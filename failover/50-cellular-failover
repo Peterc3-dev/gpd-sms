@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# NetworkManager dispatcher — make a cellular connection a FAILOVER-ONLY backup
+# for Wi-Fi:
+#
+#   Wi-Fi connected      -> cellular DOWN
+#   Wi-Fi not connected  -> cellular UP   (failover)
+#
+# Useful when your cellular plan is metered/capped (or, e.g., your Wi-Fi is
+# IPv4-only and the SIM is IPv6-only, so a connected cellular link would
+# silently carry all IPv6 traffic). Pairs with `connection.autoconnect=no` on
+# the cellular profile so the "down" sticks instead of NM auto-reconnecting it.
+#
+# CONFIGURE: create /etc/cellular-failover.conf with:
+#     CELL_UUID="<your cellular connection UUID>"   # nmcli -f NAME,UUID,TYPE connection show | grep gsm
+#     WIFI_DEV="wlan0"                              # your Wi-Fi device (nmcli device status)
+# Until CELL_UUID is set, this script is a harmless no-op.
+#
+# INSTALL: copy to /etc/NetworkManager/dispatcher.d/50-cellular-failover
+#          (root:root, mode 0755). See install-failover.sh.
+#
+# It lives in the MAIN dispatcher.d dir (reliably invoked, unlike no-wait.d).
+# The nmcli calls are detached with `setsid -f` so the script returns
+# immediately — NM never blocks on it, avoiding the classic deadlock where a
+# synchronous dispatcher script calls nmcli which waits on NM.
+
+IFACE="${1:-}"
+ACTION="${2:-}"
+
+WIFI_DEV="wlan0"
+CELL_UUID=""
+[ -r /etc/cellular-failover.conf ] && . /etc/cellular-failover.conf
+[ -n "$CELL_UUID" ] || exit 0          # not configured yet -> no-op
+
+TAG="cellular-failover"
+
+# Only re-evaluate on Wi-Fi device events or a global connectivity change.
+case "$ACTION" in
+  up|down|connectivity-change) ;;
+  *) exit 0 ;;
+esac
+if [ "$IFACE" != "$WIFI_DEV" ] && [ "$ACTION" != "connectivity-change" ]; then
+  exit 0
+fi
+
+# Serialize near-simultaneous events (down + connectivity-change).
+exec 9>/run/cellular-failover.lock
+flock -n 9 || exit 0
+
+cell_active()    { nmcli -t -f UUID connection show --active 2>/dev/null | grep -qx "$CELL_UUID"; }
+wifi_connected() { nmcli -t -f DEVICE,STATE device 2>/dev/null | grep -qx "${WIFI_DEV}:connected"; }
+
+if wifi_connected; then
+  if cell_active; then
+    logger -t "$TAG" "Wi-Fi ($WIFI_DEV) connected -> cellular DOWN"
+    setsid -f nmcli connection down "$CELL_UUID" >/dev/null 2>&1
+  fi
+else
+  if ! cell_active; then
+    logger -t "$TAG" "Wi-Fi ($WIFI_DEV) not connected -> cellular UP (failover)"
+    setsid -f nmcli connection up "$CELL_UUID" >/dev/null 2>&1
+  fi
+fi
+exit 0

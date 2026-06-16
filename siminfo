@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# siminfo — read SIM-card status from the Quectel EC25 (EG25) modem on the GPD.
+#
+#   siminfo          show SIM presence, identity, and network status
+#   siminfo --at     raw AT-command dump (diagnostics; needs a free AT port)
+#   siminfo --fix    recover a "sim-missing" modem: disable the hardware
+#                    SIM-detect pin (AT+QSIMDET=0,0) and reset the modem so it
+#                    re-reads the SIM off the data lines. Reversible.
+#
+# Background: the GPD's SIM tray doesn't wire the modem's SIM_DET pin, so with
+# QSIMDET=1,1 the EC25 reports "sim-missing" even with a good card inserted.
+# QSIMDET=0,0 is saved to the modem's NV and persists across reboots.
+set -uo pipefail
+
+c_b=$'\e[1m'; c_g=$'\e[32m'; c_r=$'\e[31m'; c_y=$'\e[33m'; c_0=$'\e[0m'
+[ -t 1 ] || { c_b=; c_g=; c_r=; c_y=; c_0=; }   # no colour when piped
+
+die()  { echo "${c_r}error:${c_0} $*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+have mmcli || die "ModemManager (mmcli) not found"
+
+# --- discover the current modem / SIM indexes (they change after a reset) ----
+modem_path=$(mmcli -L 2>/dev/null | grep -oE '/org/freedesktop/ModemManager1/Modem/[0-9]+' | head -1)
+[ -n "$modem_path" ] || die "no modem found (is ModemManager running, modem powered?)"
+mi=${modem_path##*/}
+
+# --- shared raw-AT helper (used by --at and --fix) ---------------------------
+free_at_port() {                      # echo first AT port not held by something
+  for p in /dev/ttyUSB3 /dev/ttyUSB2; do
+    [ -c "$p" ] || continue
+    if { exec 9<>"$p"; } 2>/dev/null; then exec 9>&-; echo "$p"; return 0; fi
+  done
+  return 1
+}
+send_at() {                           # send_at <PORT> <CMD> [read_secs]
+  local port="$1" cmd="$2" secs="${3:-2.5}"
+  stty -F "$port" 115200 raw -echo -echoe -echok -echoctl -echoke 2>/dev/null
+  ( timeout "$secs" cat "$port" ) & local r=$!
+  sleep 0.25
+  printf '%s\r' "$cmd" > "$port"
+  wait "$r" 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------- #
+case "${1:-status}" in
+
+  --at|-a)
+    port=$(free_at_port) || die "no free AT port — ModemManager holds them; try 'siminfo' (mmcli) or 'siminfo --fix'"
+    echo "${c_b}Raw AT dump on $port${c_0}"
+    for cmd in ATI AT+QSIMDET? AT+QSIMSTAT? AT+CPIN? AT+QCCID AT+CIMI AT+QINISTAT AT+CSQ AT+COPS?; do
+      echo "${c_y}>>> $cmd${c_0}"; send_at "$port" "$cmd"; echo
+    done
+    ;;
+
+  --fix|-f)
+    echo "${c_b}Recovering modem: disable hardware SIM-detect + reset${c_0}"
+    echo "This briefly drops cellular while ModemManager is stopped."
+    echo "Stopping ModemManager to free the AT port..."
+    sudo systemctl stop ModemManager || die "could not stop ModemManager"
+    # always bring ModemManager back — even on Ctrl-C or a mid-way failure
+    trap 'echo; echo "Restoring ModemManager..."; sudo systemctl start ModemManager' EXIT INT TERM
+    port=""
+    for p in /dev/ttyUSB3 /dev/ttyUSB2; do [ -c "$p" ] && { port="$p"; break; }; done
+    [ -n "$port" ] || die "no AT port found"
+    echo "  AT+QSIMDET=0,0  (disable hardware SIM detection)"
+    send_at "$port" "AT+QSIMDET=0,0"
+    echo "  AT+CFUN=1,1     (full modem reset)"
+    send_at "$port" "AT+CFUN=1,1" 3
+    echo "Waiting for modem to re-enumerate..."
+    for i in $(seq 1 30); do [ -c "$port" ] || break; sleep 1; done   # port vanishes
+    for i in $(seq 1 40); do [ -c /dev/ttyUSB2 ] && break; sleep 1; done # ...and returns
+    trap - EXIT INT TERM
+    echo "Restarting ModemManager..."
+    sudo systemctl start ModemManager
+    echo "Done. Give it ~10s, then run: ${c_b}siminfo${c_0}"
+    ;;
+
+  status|"")
+    m=$(mmcli -m "$mi" 2>/dev/null)
+    state=$(grep -m1 'state:'                <<<"$m" | sed 's/.*state:[[:space:]]*//')
+    fail=$(grep -m1 'failed reason'          <<<"$m" | sed 's/.*failed reason:[[:space:]]*//')
+    op=$(grep -m1 'operator name'            <<<"$m" | sed 's/.*operator name:[[:space:]]*//')
+    reg=$(grep -m1 'registration'            <<<"$m" | sed 's/.*registration:[[:space:]]*//')
+    tech=$(grep -m1 'access tech'            <<<"$m" | sed 's/.*access tech:[[:space:]]*//')
+    sig=$(grep -m1 'signal quality'          <<<"$m" | sed 's/.*signal quality:[[:space:]]*//')
+    sim_path=$(grep -m1 -oE '/org/freedesktop/ModemManager1/SIM/[0-9]+' <<<"$m")
+
+    echo "${c_b}Modem${c_0} (Modem/$mi)"
+    if grep -qi 'failed' <<<"$state"; then
+      echo "  state:    ${c_r}${state}${c_0}${fail:+  (${fail})}"
+    else
+      echo "  state:    ${c_g}${state}${c_0}"
+    fi
+
+    if [ -n "$sim_path" ]; then
+      si=${sim_path##*/}
+      s=$(mmcli -i "$si" 2>/dev/null)
+      iccid=$(grep -m1 'iccid'        <<<"$s" | sed 's/.*iccid:[[:space:]]*//')
+      imsi=$(grep -m1 'imsi'          <<<"$s" | sed 's/.*imsi:[[:space:]]*//')
+      simop=$(grep -m1 'operator id'  <<<"$s" | sed 's/.*operator id:[[:space:]]*//')
+      echo "${c_b}SIM${c_0} (SIM/$si)  ${c_g}detected${c_0}"
+      echo "  ICCID:    ${iccid:-?}"
+      echo "  IMSI:     ${imsi:-?}"
+      echo "  home PLMN:${simop:+ $simop}"
+    else
+      echo "${c_b}SIM${c_0}  ${c_r}not detected${c_0}"
+      echo "  → try: ${c_b}siminfo --fix${c_0}   (then re-seat the card if still missing)"
+    fi
+
+    echo "${c_b}Network${c_0}"
+    echo "  operator: ${op:-—}${reg:+  ($reg)}"
+    echo "  access:   ${tech:-—}    signal: ${sig:-—}"
+    apn=$(mmcli -m "$mi" 2>/dev/null | grep -oE 'Bearer/[0-9]+' | head -1)
+    if [ -n "$apn" ]; then
+      bi=${apn##*/}
+      conn=$(mmcli -b "$bi" 2>/dev/null | grep -m1 'connected:' | sed 's/.*connected:[[:space:]]*//')
+      bapn=$(mmcli -b "$bi" 2>/dev/null | grep -m1 'apn:'       | sed 's/.*apn:[[:space:]]*//')
+      echo "  bearer:   connected=${conn:-?}  apn=${bapn:-?}"
+    fi
+    ;;
+
+  -h|--help)
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+
+  *)
+    die "unknown option '$1' (try: siminfo --help)"
+    ;;
+esac

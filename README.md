@@ -77,6 +77,51 @@ gpd-sms blocked               list blocked numbers
 
 **Signal-dependent.** Delivery timing tracks your coverage — if the modem is mid-`searching`, sends fail (retry) and inbound texts queue until it re-registers. The header shows the live state.
 
+## Companion tools
+
+This repo also ships two small cellular utilities that pair with `gpd-sms`:
+
+### `siminfo` — SIM / modem status (and a SIM-not-detected fix)
+
+```
+siminfo            SIM presence, ICCID/IMSI, operator, signal, data bearer
+siminfo --at       raw AT-command dump (diagnostics; needs a free AT port)
+siminfo --fix      recover a "sim-missing" Quectel modem by disabling the
+                   hardware SIM-detect pin (AT+QSIMDET=0,0) and resetting it
+```
+
+`--fix` is for a specific, common gotcha: some laptop/M.2 SIM trays don't wire
+the modem's SIM-detect pin, so a Quectel EC25/EG25 reports `sim-missing` even
+with a perfectly good card inserted. `AT+QSIMDET=0,0` tells it to read the SIM
+off the data lines instead; the setting persists in the modem's NV. Installed by
+`install.sh` alongside `gpd-sms`.
+
+### `failover/` — cellular as a Wi-Fi failover
+
+A NetworkManager dispatcher that keeps a cellular connection **down while Wi-Fi
+is up** and brings it **up when Wi-Fi drops** — so a metered SIM isn't used
+unless you actually need it. Config-driven (set your connection UUID + Wi-Fi
+device in `/etc/cellular-failover.conf`). See [failover/README.md](failover/README.md).
+
+## Troubleshooting
+
+**Modem is visible to the OS but won't register to any network** — the Quectel
+EC25/EG25 ships **FCC-locked**, and ModemManager needs an unlock script linked
+in for it. Vendor `2c7c` = Quectel:
+
+```sh
+sudo ln -s /usr/share/ModemManager/fcc-unlock.available.d/2c7c \
+           /etc/ModemManager/fcc-unlock.d/
+sudo systemctl restart ModemManager
+```
+
+Without this the modem shows up in `mmcli` but silently refuses to connect — it
+looks like a SIM or code problem but it's the FCC lock. (Credit: the
+[Gentoo GPD Pocket 4 wiki](https://wiki.gentoo.org/wiki/GPD_Pocket_4).)
+
+**`gpd-sms` shows the SIM as missing** — see `siminfo --fix` above (un-wired
+SIM-detect pin).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

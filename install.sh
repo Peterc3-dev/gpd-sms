@@ -9,6 +9,7 @@ APPS="$HOME/.local/share/applications"
 mkdir -p "$BIN" "$APPS"
 
 install -m 0755 "$SRC_DIR/gpd-sms" "$BIN/gpd-sms"
+install -m 0755 "$SRC_DIR/siminfo" "$BIN/siminfo"
 
 # pick the first available terminal emulator
 TERM_EMU=""
@@ -40,6 +41,8 @@ chmod +x "$APPS/gpd-messages.desktop"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS" 2>/dev/null || true
 
 echo "✓ installed  $BIN/gpd-sms"
+echo "✓ installed  $BIN/siminfo"
 echo "✓ launcher   $APPS/gpd-messages.desktop  (terminal: $TERM_EMU)"
 case ":$PATH:" in *":$BIN:"*) ;; *) echo "! add $BIN to your PATH (e.g. in ~/.bashrc)";; esac
 echo "Run 'gpd-sms' in a terminal, or launch 'GPD Messages' from your app menu."
+echo "Run 'siminfo' for SIM/modem status. Failover dispatcher: see failover/README.md."

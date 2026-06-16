@@ -1,0 +1,8 @@
+# Cellular failover config — copy to /etc/cellular-failover.conf and fill in.
+
+# Your cellular connection's UUID.  Find it with:
+#     nmcli -f NAME,UUID,TYPE connection show | grep gsm
+CELL_UUID="00000000-0000-0000-0000-000000000000"
+
+# Your Wi-Fi device.  Find it with:  nmcli device status   (usually wlan0)
+WIFI_DEV="wlan0"
