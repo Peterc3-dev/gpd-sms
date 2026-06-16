@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# gpd-sms — open-on-demand SMS terminal for the GPD's Quectel modem (ModemManager).
+# Pull-based by design: no background notifier. You read/reply when you open it.
+#
+#   gpd-sms                 interactive TUI (default — this is the desktop-click target)
+#   gpd-sms status          one-line modem/SMS status
+#   gpd-sms list            print the inbox (non-interactive)
+#   gpd-sms read <id>       print one message
+#   gpd-sms send <num> <text...>   send a text
+#   gpd-sms block <num>     block a number (their texts auto-delete on open)
+#   gpd-sms unblock <num>   remove a block
+#   gpd-sms blocked         list blocked numbers
+#
+# Read/list via mmcli; SEND via busctl D-Bus (mmcli's create-sms breaks on commas).
+set -uo pipefail
+
+G=$'\e[92m'; DIM=$'\e[2m'; BLD=$'\e[1m'; RED=$'\e[91m'; YEL=$'\e[93m'; CYN=$'\e[96m'; X=$'\e[0m'
+[ -t 1 ] || { G=; DIM=; BLD=; RED=; YEL=; CYN=; X=; }
+
+pause(){ [ -t 0 ] && read -rsn1 -p "${DIM}[press a key]${X}" _ && echo; }
+die(){ echo "${RED}error:${X} $*" >&2; pause; exit 1; }
+have(){ command -v "$1" >/dev/null 2>&1; }
+
+have mmcli  || die "ModemManager (mmcli) not found"
+have busctl || die "busctl not found"
+
+modem_idx(){ mmcli -L 2>/dev/null | grep -oE 'Modem/[0-9]+' | head -1 | grep -oE '[0-9]+$'; }
+MI="$(modem_idx)"
+[ -n "$MI" ] || die "no modem found — is the SIM in the GPD and ModemManager running?"
+mmcli -m "$MI" -e >/dev/null 2>&1   # ensure enabled (no-op if already)
+
+kv(){ sed -n "s|^$1 *: *||p"; }     # pull a value from mmcli -K output
+
+status_line(){
+  local m; m="$(mmcli -m "$MI" -K 2>/dev/null)"
+  local st op sig
+  st=$(kv 'modem.generic.state'          <<<"$m")
+  op=$(kv 'modem.3gpp.operator-name'     <<<"$m")
+  sig=$(kv 'modem.generic.signal-quality.value' <<<"$m")
+  local col="$G"; [ "$st" = registered ] || [ "$st" = connected ] || col="$YEL"
+  printf '%s%s%s · %s · sig %s%%' "$col" "${op:-—}" "$X" "${st:-?}" "${sig:-?}"
+}
+
+normalize_num(){
+  local n="${1//[^0-9+]/}"
+  case "$n" in
+    +*)            echo "$n" ;;
+    1[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) echo "+$n" ;;
+    [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9])  echo "+1$n" ;;
+    *)             echo "$n" ;;
+  esac
+}
+
+# ids of received messages, newest first
+received_ids(){ mmcli -m "$MI" --messaging-list-sms 2>/dev/null | grep -oE '/SMS/[0-9]+ \(received\)' | grep -oE '[0-9]+' | sort -rn; }
+
+sms_get(){ mmcli -s "$1" -K 2>/dev/null; }   # one message as key=value
+
+# --- blocklist (local; carrier can't be reached from this setup) -------------
+BLOCKDIR="$HOME/.config/gpd-sms"; BLOCKFILE="$BLOCKDIR/blocked"
+is_blocked(){ local n; n="$(normalize_num "$1")"; [ -n "$n" ] && [ -s "$BLOCKFILE" ] && grep -qxF "$n" "$BLOCKFILE" 2>/dev/null; }
+block_add(){ mkdir -p "$BLOCKDIR"; local n; n="$(normalize_num "$1")"; [ -n "$n" ] || return 1
+             grep -qxF "$n" "$BLOCKFILE" 2>/dev/null || printf '%s\n' "$n" >> "$BLOCKFILE"; }
+block_rm(){ [ -f "$BLOCKFILE" ] || return 0; local n; n="$(normalize_num "$1")"
+            grep -vxF "$n" "$BLOCKFILE" > "$BLOCKFILE.tmp" 2>/dev/null; mv "$BLOCKFILE.tmp" "$BLOCKFILE"; }
+purge_from(){ local n c=0 i f; n="$(normalize_num "$1")"
+              for i in $(received_ids); do
+                f="$(normalize_num "$(sms_get "$i" | kv 'sms.content.number')")"
+                [ "$f" = "$n" ] && mmcli -m "$MI" --messaging-delete-sms="$i" >/dev/null 2>&1 && c=$((c+1))
+              done; echo "$c"; }
+
+# print "id<TAB>from<TAB>date<TAB>text" for an id
+sms_row(){
+  local s; s="$(sms_get "$1")"
+  local num txt ts
+  num=$(kv 'sms.content.number'        <<<"$s")
+  txt=$(kv 'sms.content.text'          <<<"$s" | tr '\n\t' '  ')
+  ts=$(kv 'sms.properties.timestamp'   <<<"$s" | sed 's/T/ /;s/[-+][0-9][0-9]:[0-9][0-9]$//')
+  printf '%s\t%s\t%s\t%s' "$1" "${num:-?}" "${ts:-}" "${txt:-}"
+}
+
+send_sms(){
+  local to text; to="$(normalize_num "$1")"; shift; text="$*"
+  [ -n "$to" ] && [ -n "$text" ] || { echo "${RED}need a number and text${X}"; return 1; }
+  local res id
+  res="$(busctl call --system org.freedesktop.ModemManager1 \
+        "/org/freedesktop/ModemManager1/Modem/$MI" \
+        org.freedesktop.ModemManager1.Modem.Messaging Create \
+        'a{sv}' 2 number s "$to" text s "$text" 2>&1)"
+  id="$(grep -oE '/SMS/[0-9]+' <<<"$res" | grep -oE '[0-9]+$')"
+  [ -n "$id" ] || { echo "${RED}create failed:${X} $res"; return 1; }
+  if mmcli -s "$id" --send >/dev/null 2>&1; then
+    echo "${G}✓ sent${X} to $to"
+  else
+    echo "${RED}✗ send failed${X} (modem registered? run: gpd-sms status). Draft kept as SMS/$id"
+    return 1
+  fi
+}
+
+view_message(){
+  local id="$1" s num txt ts
+  s="$(sms_get "$id")"
+  num=$(kv 'sms.content.number' <<<"$s")
+  txt=$(kv 'sms.content.text'   <<<"$s")
+  ts=$(kv 'sms.properties.timestamp' <<<"$s" | sed 's/T/ /;s/[-+][0-9][0-9]:[0-9][0-9]$//')
+  while :; do
+    clear
+    printf '%s\n' "${CYN}${BLD}From:${X} ${num:-?}   ${DIM}${ts}${X}"
+    printf '%s\n\n' "${DIM}────────────────────────────────────────${X}"
+    printf '%s\n\n' "$txt"
+    local act
+    act=$(printf '%s\n' "↩  Reply" "🗑  Delete" "🚫  Block sender" "⬅  Back" | fzf --prompt="msg ▸ " --reverse --height=40% 2>/dev/null) || return
+    case "$act" in
+      "↩  Reply") clear; compose "$num"; return ;;
+      "🗑  Delete") mmcli -m "$MI" --messaging-delete-sms="$id" >/dev/null 2>&1 && return ;;
+      "🚫  Block sender") block_add "$num"; purge_from "$num" >/dev/null; return ;;
+      *) return ;;
+    esac
+  done
+}
+
+compose(){
+  local to="${1:-}" text
+  clear
+  printf '%s\n' "${CYN}${BLD}New message${X}"
+  printf '%s\n\n' "${DIM}(blank + Enter at any prompt = ↩ back)${X}"
+  if [ -n "$to" ]; then
+    printf 'To: %s\n' "$to"
+  else
+    read -rp "To (number): " to || { return; }     # Ctrl-D/EOF = back
+    to="${to//[[:cntrl:]]/}"                        # strip stray Esc/control bytes
+    [ -n "$to" ] || { printf '%s\n' "${DIM}↩ back${X}"; sleep 0.4; return; }
+  fi
+  read -rp "Message: " text || { return; }
+  text="${text//[[:cntrl:]]/}"
+  [ -n "$text" ] || { printf '%s\n' "${DIM}↩ back${X}"; sleep 0.4; return; }
+  echo; send_sms "$to" "$text"; sleep 2
+}
+
+inbox(){
+  local ids rows
+  mapfile -t ids < <(received_ids)
+  if [ "${#ids[@]}" -eq 0 ]; then clear; echo "${DIM}(inbox empty)${X}"; sleep 1.5; return; fi
+  rows=""
+  local i row from
+  for i in "${ids[@]}"; do
+    row="$(sms_row "$i")"; from="$(cut -f2 <<<"$row")"
+    if is_blocked "$from"; then mmcli -m "$MI" --messaging-delete-sms="$i" >/dev/null 2>&1; continue; fi
+    rows+="$row"$'\n'
+  done
+  if [ -z "$rows" ]; then clear; echo "${DIM}(inbox empty)${X}"; sleep 1.5; return; fi
+  local sel id
+  sel=$(printf '%s' "$rows" | fzf --prompt="inbox ▸ " --reverse --height=100% \
+        --delimiter='\t' --with-nth=2,3,4 \
+        --header="${BLD}Inbox${X} — enter to open, esc to go back" \
+        --preview='echo {4}' --preview-window=down,3,wrap 2>/dev/null) || return
+  id=$(cut -f1 <<<"$sel")
+  [ -n "$id" ] && view_message "$id"
+}
+
+blocked_menu(){
+  while :; do
+    clear
+    printf '%s\n\n' "${CYN}${BLD}Blocked numbers${X}"
+    if [ ! -s "$BLOCKFILE" ]; then echo "${DIM}(none blocked)${X}"; sleep 1.2; return; fi
+    local sel ans
+    sel=$(cat "$BLOCKFILE" | fzf --prompt="blocked ▸ " --reverse --height=100% \
+          --header="${BLD}Blocked${X} — enter a number to unblock it, esc to go back" 2>/dev/null) || return
+    [ -n "$sel" ] || return
+    ans=$(printf '%s\n' "Unblock $sel" "Keep blocked" | fzf --prompt="? ▸ " --reverse --height=30% 2>/dev/null) || continue
+    [ "$ans" = "Unblock $sel" ] && block_rm "$sel"
+  done
+}
+
+tui(){
+  have fzf || die "fzf not found (needed for the interactive view) — use: gpd-sms list / send"
+  while :; do
+    clear
+    printf '%s\n' "${G}${BLD} B00 · GPD MESSAGES${X}"
+    printf '%s\n' "${DIM} $(status_line)${X}"
+    printf '%s\n\n' "${DIM}────────────────────────────────────────${X}"
+    local choice n
+    choice=$(printf '%s\n' "📥  Inbox" "✉️   New message" "🚫  Blocked" "🔄  Refresh" "🚪  Quit" \
+             | fzf --prompt="gpd-sms ▸ " --reverse --height=60% 2>/dev/null) || break
+    case "$choice" in
+      "📥  Inbox")       inbox ;;
+      "✉️   New message") compose ;;
+      "🚫  Blocked")      blocked_menu ;;
+      "🔄  Refresh")      n="$(modem_idx)"; [ -n "$n" ] && MI="$n" ;;
+      *) break ;;
+    esac
+  done
+  clear
+}
+
+case "${1:-}" in
+  ""|tui)   tui ;;
+  status)   status_line; echo ;;
+  list)     ids=$(received_ids); [ -n "$ids" ] || { echo "(inbox empty)"; exit 0; }
+            for i in $ids; do IFS=$'\t' read -r _ f d t < <(sms_row "$i")
+              is_blocked "$f" && { mmcli -m "$MI" --messaging-delete-sms="$i" >/dev/null 2>&1; continue; }
+              printf '%s  %s  %s\n' "${G}$f${X}" "${DIM}$d${X}" "$t"; done ;;
+  read)     [ -n "${2:-}" ] || die "usage: gpd-sms read <id>"; mmcli -s "$2" 2>&1 ;;
+  send)     [ -n "${3:-}" ] || die "usage: gpd-sms send <number> <text...>"; n="$2"; shift 2; send_sms "$n" "$*" ;;
+  block)    [ -n "${2:-}" ] || die "usage: gpd-sms block <number>"; n="$(normalize_num "$2")"; block_add "$n"
+            c="$(purge_from "$n")"; echo "blocked $n  (deleted $c existing; future texts auto-drop on open)" ;;
+  unblock)  [ -n "${2:-}" ] || die "usage: gpd-sms unblock <number>"; n="$(normalize_num "$2")"; block_rm "$n"; echo "unblocked $n" ;;
+  blocked)  [ -s "$BLOCKFILE" ] && cat "$BLOCKFILE" || echo "(no blocked numbers)" ;;
+  -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) die "unknown command '$1' (try: gpd-sms --help)" ;;
+esac
